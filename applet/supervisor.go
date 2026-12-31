@@ -1,0 +1,546 @@
+package applet
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// Options carries the runtime paths and network parameters handed over by the
+// RPKG host (via bin/run.sh).
+type Options struct {
+	Listen     string
+	DataDir    string
+	RuntimeDir string
+	LanIP      string
+	LanBridge  string
+	ZTBinary   string
+	PkgDir     string
+	Hooks      bool
+}
+
+// StatusSnapshot is what the web UI / API sees.
+type StatusSnapshot struct {
+	Running      bool        `json:"running"`
+	Ready        bool        `json:"ready"`
+	Address      string      `json:"address"`
+	Online       bool        `json:"online"`
+	Version      string      `json:"version"`
+	Interface    string      `json:"interface"`
+	PolicyActive bool        `json:"policy_active"`
+	Networks     []ZTNetwork `json:"networks"`
+	PeerCount    int         `json:"peer_count"`
+	Settings     Settings    `json:"settings"`
+	LastError    string      `json:"last_error"`
+	Hint         string      `json:"hint"`
+	UpdatedAt    string      `json:"updated_at"`
+}
+
+// App owns settings, the ZeroTier supervisor and the HTTP API.
+type App struct {
+	opt Options
+	log *log.Logger
+
+	mu       sync.RWMutex
+	settings Settings
+	status   StatusSnapshot
+}
+
+// NewApp loads persisted settings and prepares the initial status.
+func NewApp(opt Options, logger *log.Logger) *App {
+	if logger == nil {
+		logger = log.New(os.Stderr, "zerotier: ", log.LstdFlags)
+	}
+	a := &App{opt: opt, log: logger}
+	s, err := LoadSettings(opt.DataDir)
+	if err != nil {
+		logger.Printf("load settings failed, using defaults: %v", err)
+		s = DefaultSettings()
+	} else if _, statErr := os.Stat(SettingsPath(opt.DataDir)); os.IsNotExist(statErr) {
+		if saveErr := SaveSettings(opt.DataDir, s); saveErr != nil {
+			logger.Printf("cannot persist default settings: %v", saveErr)
+		}
+	}
+	a.settings = s
+	a.status = StatusSnapshot{Settings: s, Networks: []ZTNetwork{}}
+	return a
+}
+
+// Settings returns a copy of the current settings.
+func (a *App) Settings() Settings {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	s := a.settings
+	s.Networks = append([]string(nil), a.settings.Networks...)
+	return s
+}
+
+// Snapshot returns a deep-enough copy of the current status.
+func (a *App) Snapshot() StatusSnapshot {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	st := a.status
+	st.Settings = a.settings
+	st.Settings.Networks = append([]string(nil), a.settings.Networks...)
+	st.Networks = append([]ZTNetwork(nil), a.status.Networks...)
+	return st
+}
+
+// UpdateSettings validates, persists and activates new settings.
+func (a *App) UpdateSettings(in Settings) (Settings, error) {
+	clean, err := in.Validated()
+	if err != nil {
+		return Settings{}, err
+	}
+	if err := SaveSettings(a.opt.DataDir, clean); err != nil {
+		return Settings{}, err
+	}
+	a.mu.Lock()
+	a.settings = clean
+	a.status.Settings = clean
+	a.mu.Unlock()
+	return clean, nil
+}
+
+func (a *App) setStatus(st StatusSnapshot) {
+	a.mu.Lock()
+	st.Settings = a.settings
+	a.status = st
+	a.mu.Unlock()
+}
+
+func nextBackoff(d time.Duration) time.Duration {
+	if d <= 0 {
+		d = time.Second
+	}
+	d *= 2
+	if d > 30*time.Second {
+		d = 30 * time.Second
+	}
+	return d
+}
+
+// Run is the supervisor main loop. It starts zerotier-one, keeps network
+// membership in sync with settings, publishes runtime/net.env and invokes the
+// plugin's own network hook scripts whenever the zt interface appears.
+func (a *App) Run(ctx context.Context) {
+	home := filepath.Join(a.opt.DataDir, "zerotier-one")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		a.setStatus(StatusSnapshot{Settings: a.Settings(), Networks: []ZTNetwork{}, LastError: "创建数据目录失败: " + err.Error(), UpdatedAt: nowRFC3339()})
+		a.log.Printf("mkdir %s: %v", home, err)
+		return
+	}
+	if err := os.MkdirAll(a.opt.RuntimeDir, 0o755); err != nil {
+		a.log.Printf("mkdir runtime %s: %v", a.opt.RuntimeDir, err)
+	}
+
+	var (
+		proc         *exec.Cmd
+		exitCh       chan error
+		backoff      = time.Second
+		lastStart    time.Time
+		lastDev      string
+		lastPolicy   bool
+		joinAttempts = map[string]time.Time{}
+	)
+
+	stopChild := func() {
+		if proc == nil || proc.Process == nil {
+			proc, exitCh = nil, nil
+			return
+		}
+		_ = proc.Process.Signal(syscall.SIGTERM)
+		select {
+		case <-exitCh:
+		case <-time.After(4 * time.Second):
+			_ = proc.Process.Kill()
+			<-exitCh
+		}
+		proc, exitCh = nil, nil
+	}
+
+	for {
+		if ctx.Err() != nil {
+			break
+		}
+		cur := a.Settings()
+
+		// local.conf is rewritten on change; ZeroTier only reads it at start.
+		changed, lerr := WriteLocalConf(home, cur)
+		if lerr != nil {
+			a.log.Printf("write local.conf: %v", lerr)
+		}
+		if changed && proc != nil && time.Since(lastStart) > 5*time.Second {
+			a.log.Printf("local.conf changed; restarting zerotier-one")
+			stopChild()
+			lastStart = time.Time{}
+		}
+
+		if proc == nil && (lastStart.IsZero() || time.Since(lastStart) >= backoff) {
+			cmd := exec.Command(a.opt.ZTBinary, fmt.Sprintf("-p%d", cur.PrimaryPort), home)
+			cmd.Dir = home
+			cmd.Stdout = os.Stdout
+			cmd.Stderr = os.Stderr
+			cmd.SysProcAttr = childProcAttr()
+			if err := cmd.Start(); err != nil {
+				a.log.Printf("start zerotier-one: %v", err)
+				a.setStatus(StatusSnapshot{Settings: cur, Networks: []ZTNetwork{}, LastError: "启动 ZeroTier 失败: " + err.Error(), UpdatedAt: nowRFC3339()})
+				lastStart = time.Now()
+				backoff = nextBackoff(backoff)
+			} else {
+				proc = cmd
+				exitCh = make(chan error, 1)
+				go func(c *exec.Cmd, ch chan error) { ch <- c.Wait() }(cmd, exitCh)
+				lastStart = time.Now()
+				backoff = time.Second
+				a.log.Printf("zerotier-one started pid=%d port=%d home=%s", cmd.Process.Pid, cur.PrimaryPort, home)
+			}
+		}
+
+		if proc != nil {
+			select {
+			case werr := <-exitCh:
+				a.log.Printf("zerotier-one exited: %v", werr)
+				proc, exitCh = nil, nil
+				lastStart = time.Now()
+				backoff = nextBackoff(backoff)
+				if lastDev != "" {
+					a.runHook(ctx, "net_down.sh")
+					lastDev = ""
+				}
+				_ = os.Remove(filepath.Join(a.opt.RuntimeDir, "net.env"))
+				a.setStatus(StatusSnapshot{Settings: cur, Networks: []ZTNetwork{}, LastError: fmt.Sprintf("ZeroTier 进程退出，正在重试: %v", werr), UpdatedAt: nowRFC3339()})
+			default:
+				a.reconcile(ctx, home, cur, proc, &lastDev, &lastPolicy, joinAttempts)
+			}
+		} else if !lastStart.IsZero() && time.Since(lastStart) >= backoff {
+			// handled at the top of the next iteration; nothing else to do
+		}
+
+		wait := 2 * time.Second
+		if proc == nil && !lastStart.IsZero() {
+			if d := backoff - time.Since(lastStart); d > 0 && d < wait {
+				wait = d
+			}
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(wait):
+		}
+	}
+
+	stopChild()
+	_ = os.Remove(filepath.Join(a.opt.RuntimeDir, "net.env"))
+}
+
+func (a *App) reconcile(ctx context.Context, home string, cur Settings, proc *exec.Cmd, lastDev *string, lastPolicy *bool, joinAttempts map[string]time.Time) {
+	now := nowRFC3339()
+
+	// 1) Local API readiness. First start generates an identity (10–30 s).
+	infoRaw, err := runZTCLI(ctx, a.opt.ZTBinary, home, 5*time.Second, "info")
+	if err != nil {
+		st := StatusSnapshot{
+			Running: true, Ready: false, Settings: cur, Networks: []ZTNetwork{},
+			Interface: *lastDev, Hint: "等待 ZeroTier 本地 API 就绪（首次启动生成设备身份可能需要 10–30 秒）",
+			UpdatedAt: now,
+		}
+		a.setStatus(st)
+		a.writeStatusTxt(st)
+		return
+	}
+	info, err := parseZTInfo(infoRaw)
+	if err != nil {
+		a.log.Printf("parse info: %v", err)
+	}
+
+	// 2) Current networks.
+	var nets []ZTNetwork
+	if out, e := runZTCLI(ctx, a.opt.ZTBinary, home, 5*time.Second, "listnetworks"); e == nil {
+		nets, _ = parseZTNetworks(out)
+	} else {
+		nets = []ZTNetwork{}
+	}
+
+	have := map[string]bool{}
+	for _, n := range nets {
+		id := strings.ToLower(n.ID)
+		if id == "" {
+			id = strings.ToLower(n.NWID)
+		}
+		if id != "" {
+			have[id] = true
+		}
+	}
+	desired := map[string]bool{}
+	for _, id := range cur.Networks {
+		desired[id] = true
+	}
+	var opErr string
+	// Join desired networks not yet present.
+	for _, id := range cur.Networks {
+		if have[id] {
+			continue
+		}
+		if t, ok := joinAttempts[id]; ok && time.Since(t) < 20*time.Second {
+			continue
+		}
+		joinAttempts[id] = time.Now()
+		if _, e := runZTCLI(ctx, a.opt.ZTBinary, home, 10*time.Second, "join", id); e != nil {
+			opErr = "加入网络 " + id + " 失败: " + e.Error()
+			a.log.Printf("%s", opErr)
+		} else {
+			a.log.Printf("joined network %s", id)
+		}
+	}
+	// Leave networks that were removed from settings.
+	for id := range have {
+		if desired[id] {
+			continue
+		}
+		if _, e := runZTCLI(ctx, a.opt.ZTBinary, home, 8*time.Second, "leave", id); e != nil {
+			opErr = "离开网络 " + id + " 失败: " + e.Error()
+			a.log.Printf("%s", opErr)
+		} else {
+			a.log.Printf("left network %s", id)
+			delete(joinAttempts, id)
+		}
+	}
+
+	// 3) Interface detection (authoritative: portDeviceName from networks).
+	dev := ""
+	for _, n := range nets {
+		if n.PortDeviceName != "" {
+			dev = n.PortDeviceName
+			break
+		}
+	}
+
+	// 4) Peer count (best effort).
+	peers := 0
+	if out, e := runZTCLI(ctx, a.opt.ZTBinary, home, 5*time.Second, "listpeers"); e == nil {
+		var raw []json.RawMessage
+		if json.Unmarshal(bytesTrim(out), &raw) == nil {
+			peers = len(raw)
+		}
+	}
+
+	// 5) Publish net.env and drive hook scripts.
+	switch {
+	case dev != "" && dev != *lastDev:
+		a.writeNetEnv(cur, dev)
+		if *lastDev != "" {
+			// Interface changed: tear the previous rules down first.
+			a.runHook(ctx, "net_down.sh")
+		}
+		a.runHook(ctx, "net_up.sh")
+		*lastDev = dev
+		*lastPolicy = cur.PolicyRouting
+		a.log.Printf("zt interface up: %s (lan_masq=%v policy=%v)", dev, cur.LanMasquerade, cur.PolicyRouting)
+	case dev == "" && *lastDev != "":
+		a.runHook(ctx, "net_down.sh")
+		_ = os.Remove(filepath.Join(a.opt.RuntimeDir, "net.env"))
+		*lastDev = ""
+		*lastPolicy = cur.PolicyRouting
+		a.log.Printf("zt interface removed")
+	case dev != "":
+		a.writeNetEnv(cur, dev)
+		if cur.PolicyRouting != *lastPolicy {
+			if cur.PolicyRouting {
+				a.runHook(ctx, "policy_sync.sh")
+			} else {
+				a.runHook(ctx, "policy_sync.sh", "clean")
+			}
+			*lastPolicy = cur.PolicyRouting
+		} else if cur.PolicyRouting {
+			a.runHook(ctx, "policy_sync.sh")
+		}
+	}
+
+	hint := ""
+	switch {
+	case len(cur.Networks) == 0:
+		hint = "尚未配置网络：在上方填入 Network ID（16 位十六进制）并保存"
+	case dev == "":
+		hint = "已提交加入，等待网络配置下发并创建 zt 接口；私有网络需先在 ZeroTier Central 授权本设备"
+	}
+
+	st := StatusSnapshot{
+		Running:      true,
+		Ready:        true,
+		Address:      info.Address,
+		Online:       info.Online,
+		Version:      info.Version,
+		Interface:    dev,
+		PolicyActive: dev != "" && cur.PolicyRouting,
+		Networks:     nets,
+		PeerCount:    peers,
+		LastError:    opErr,
+		Hint:         hint,
+		UpdatedAt:    now,
+	}
+	a.setStatus(st)
+	a.writeStatusTxt(st)
+}
+
+func (a *App) writeNetEnv(s Settings, dev string) {
+	if a.opt.RuntimeDir == "" {
+		return
+	}
+	policy := "0"
+	if s.PolicyRouting {
+		policy = "1"
+	}
+	masq := "0"
+	if s.LanMasquerade {
+		masq = "1"
+	}
+	content := fmt.Sprintf("DEV=%s\nLAN_CIDR=%s\nLAN_MASQ=%s\nPOLICY=%s\n", dev, lanCIDR(a.opt.LanIP), masq, policy)
+	p := filepath.Join(a.opt.RuntimeDir, "net.env")
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
+		a.log.Printf("write net.env: %v", err)
+		return
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		a.log.Printf("rename net.env: %v", err)
+	}
+}
+
+func (a *App) writeStatusTxt(st StatusSnapshot) {
+	if a.opt.RuntimeDir == "" {
+		return
+	}
+	var b strings.Builder
+	b.WriteString("ZeroTier 组网状态\n")
+	state := "未运行"
+	if st.Running {
+		if st.Ready {
+			state = "运行中"
+		} else {
+			state = "启动中"
+		}
+	}
+	fmt.Fprintf(&b, "  服务: %s\n", state)
+	if st.Ready {
+		fmt.Fprintf(&b, "  ZeroTier 地址: %s（在线: %v）\n", orDash(st.Address), st.Online)
+		fmt.Fprintf(&b, "  内核版本: %s\n", orDash(st.Version))
+	} else {
+		b.WriteString("  ZeroTier 地址: 等待本地 API 就绪…\n")
+	}
+	fmt.Fprintf(&b, "  接口: %s\n", orDash(st.Interface))
+	fmt.Fprintf(&b, "  策略路由: %s\n", onOff(st.PolicyActive))
+	if len(st.Networks) == 0 {
+		b.WriteString("  网络: （无）\n")
+	} else {
+		b.WriteString("  网络:\n")
+		for _, n := range st.Networks {
+			ip := "未分配"
+			if len(n.AssignedAddresses) > 0 {
+				ip = strings.Join(n.AssignedAddresses, ", ")
+			}
+			fmt.Fprintf(&b, "    - %s  %s  状态=%s  IP=%s\n", orDash(n.ID), orDash(n.Name), orDash(n.Status), ip)
+		}
+	}
+	if st.Hint != "" {
+		fmt.Fprintf(&b, "  提示: %s\n", st.Hint)
+	}
+	if st.LastError != "" {
+		fmt.Fprintf(&b, "  最近错误: %s\n", st.LastError)
+	}
+	p := filepath.Join(a.opt.RuntimeDir, "status.txt")
+	_ = os.WriteFile(p, []byte(b.String()), 0o600)
+}
+
+func (a *App) runHook(ctx context.Context, name string, args ...string) {
+	if !a.opt.Hooks {
+		return
+	}
+	script := filepath.Join(a.opt.PkgDir, "scripts", name)
+	if _, err := os.Stat(script); err != nil {
+		return
+	}
+	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	argv := append([]string{script}, args...)
+	cmd := exec.CommandContext(cctx, "sh", argv...)
+	cmd.Dir = a.opt.PkgDir
+	cmd.Env = mergeEnv(os.Environ(), map[string]string{
+		"RPKG_RUNTIME_DIR": a.opt.RuntimeDir,
+		"RPKG_LAN_BRIDGE":  a.opt.LanBridge,
+		"RPKG_LAN_IP":      a.opt.LanIP,
+		"RPKG_PKG_DIR":     a.opt.PkgDir,
+	})
+	out, err := cmd.CombinedOutput()
+	msg := strings.TrimSpace(string(out))
+	if err != nil {
+		a.log.Printf("hook %s %v failed: %v: %s", name, args, err, msg)
+	} else if msg != "" {
+		a.log.Printf("hook %s %v: %s", name, args, msg)
+	}
+}
+
+// mergeEnv returns base with the given keys replaced (not duplicated).
+func mergeEnv(base []string, overrides map[string]string) []string {
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, kv := range base {
+		if i := strings.IndexByte(kv, '='); i > 0 {
+			if _, ok := overrides[kv[:i]]; ok {
+				continue
+			}
+		}
+		out = append(out, kv)
+	}
+	keys := make([]string, 0, len(overrides))
+	for k := range overrides {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		out = append(out, k+"="+overrides[k])
+	}
+	return out
+}
+
+// lanCIDR derives the /24 LAN prefix from RPKG_LAN_IP (e.g. 192.168.5.1 ->
+// 192.168.5.0/24). Returns "" when the address is not IPv4.
+func lanCIDR(ip string) string {
+	parsed := net.ParseIP(strings.TrimSpace(ip))
+	if parsed == nil {
+		return ""
+	}
+	v4 := parsed.To4()
+	if v4 == nil {
+		return ""
+	}
+	return fmt.Sprintf("%d.%d.%d.0/24", v4[0], v4[1], v4[2])
+}
+
+func bytesTrim(b []byte) []byte {
+	return []byte(strings.TrimSpace(string(b)))
+}
+
+func nowRFC3339() string { return time.Now().UTC().Format(time.RFC3339) }
+
+func orDash(s string) string {
+	if s == "" {
+		return "—"
+	}
+	return s
+}
+
+func onOff(b bool) string {
+	if b {
+		return "已启用"
+	}
+	return "未启用"
+}

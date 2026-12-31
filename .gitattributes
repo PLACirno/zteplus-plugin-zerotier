@@ -1,0 +1,10 @@
+* text=auto eol=lf
+*.sh text eol=lf
+*.json text eol=lf
+*.go text eol=lf
+*.md text eol=lf
+*.py text eol=lf
+
+# vendor binaries are stored as-is
+bin/zerotier-one binary
+*.rpkg binary

@@ -1,0 +1,24 @@
+Third-party licenses
+====================
+
+1) ZeroTier One (bundled binary: bin/zerotier-one)
+---------------------------------------------------
+File:        bin/zerotier-one
+Version:     1.4.6 (official static binary for aarch64)
+Source:      https://github.com/zerotier/ZeroTierOne (tag 1.4.6)
+Downloaded:  https://download.zerotier.com/RELEASES/1.4.6/dist/static-binaries/zerotier-one.aarch64.gz
+SHA-256:     c2078466e22b81f40244cab49f59f3bcff3f2096fca9d5882e14fe0f15cbde45
+Copyright:   ZeroTier, Inc. and contributors
+License:     ZeroTier BSL 1.1 (Business Source License 1.1), with Change Date
+             2026-01-01, after which the software is governed by version 2.0 of
+             the Apache License. See the upstream LICENSE.TXT for the full text:
+             https://github.com/zerotier/ZeroTierOne/blob/1.4.6/LICENSE.txt
+
+The binary is redistributed unmodified. The plugin does not modify, patch or
+recompile ZeroTier One; it only launches the official binary as a child process
+and talks to its local control API / CLI.
+
+2) RPKG offline verifier (tools/verify_rpkg.py, tools/ed25519_pure.py)
+---------------------------------------------------------------------
+Source: https://github.com/MiohalationM/zteplus-plugin-tailscale (MIT)
+Usage:  offline packaging verification only; not shipped inside the .rpkg.

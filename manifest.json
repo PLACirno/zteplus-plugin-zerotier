@@ -1,0 +1,45 @@
+{
+  "format": 1,
+  "id": "zerotier",
+  "name": "ZeroTier 异地组网",
+  "version": "0.1.0",
+  "revision": 1,
+  "description": "官方 ZeroTier One 静态内核异地组网：TUN 接入、多网络加入、策略路由让局域网访问对端网段，仅做接口级转发保护原厂 FFE 硬件加速。",
+  "author": "Community",
+  "arch": "arm64",
+  "kind": "service",
+  "entry": "bin/run.sh",
+  "restart": "on_failure",
+  "memory_mb": 64,
+  "cpu_affinity": "non_cpu0",
+  "privileged": true,
+  "min_host_version": "2.1.0",
+  "network": {
+    "net_up": "scripts/net_up.sh",
+    "net_down": "scripts/net_down.sh"
+  },
+  "stop": "scripts/cleanup.sh",
+  "web_ui": {
+    "auto_port": true,
+    "path": "/",
+    "mount": "menu",
+    "title": "ZeroTier"
+  },
+  "healthcheck": {
+    "http_path": "/api/health",
+    "interval_s": 30,
+    "timeout_s": 3,
+    "retries": 3
+  },
+  "actions": [
+    {
+      "id": "status",
+      "label": "查看组网状态",
+      "command": "scripts/status.sh",
+      "timeout_s": 10
+    }
+  ],
+  "mcp": {
+    "expose_status": true
+  }
+}

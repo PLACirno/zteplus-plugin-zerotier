@@ -1,0 +1,13 @@
+# build outputs
+/build/
+/dist/
+/bin/zteplus-zerotier
+
+# python caches
+__pycache__/
+*.pyc
+
+# local dev data
+/data/
+*.tmp
+*.log
