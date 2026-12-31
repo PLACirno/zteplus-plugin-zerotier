@@ -39,3 +39,20 @@
 
 - 宿主自带安全策略会拦截来自非 LAN 源地址对面板/MCP 端口的访问（ZeroTier 客户端访问路由器管理页被宿主拦截属预期），不影响访问 LAN 内的其他服务。
 - 当前 MCP 会话未出现 `plugin_status_<id>` 动态诊断工具，待工具列表刷新后补充读取插件内存日志。
+
+## 2026-12-31 · v0.1.1 变更说明（尚未上机复验）
+
+背景：OpenWrt 上 ZeroTier 让外网访问 LAN 设备通常在防火墙区域开启「IP 动态伪装」（masquerade）。
+v0.1.0 只提供了反向（LAN → ZeroTier 对端）的可选伪装，没有提供 `zt → LAN` 方向。
+
+v0.1.1 新增并默认开启 `lan_access_masq`：在 `ZTEPLUS_PLUG_ZEROTIER_NAT`（`POSTROUTING` 首位）中加入
+`-s <ZeroTier 下发的 IPv4 网段> -o <LAN 网桥> -j MASQUERADE`，只匹配 ZeroTier 网段且出接口为 LAN 网桥。
+
+上机后的核对方法（脱敏）：
+
+```sh
+iptables -t nat -S ZTEPLUS_PLUG_ZEROTIER_NAT   # 期望出现 -s <zt网段> -o br0 -j MASQUERADE
+ip rule show | grep 'iif br0 lookup 92'
+```
+
+再从外网 ZeroTier 客户端访问一台 LAN 主机（需先在 ZeroTier Central 添加 LAN 网段 Managed Route，Via 填路由器 ZeroTier 地址）。

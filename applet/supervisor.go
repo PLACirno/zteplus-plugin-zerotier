@@ -150,7 +150,7 @@ func (a *App) Run(ctx context.Context) {
 		backoff      = time.Second
 		lastStart    time.Time
 		lastDev      string
-		lastPolicy   bool
+		lastFlags    string
 		joinAttempts = map[string]time.Time{}
 	)
 
@@ -221,7 +221,7 @@ func (a *App) Run(ctx context.Context) {
 				_ = os.Remove(filepath.Join(a.opt.RuntimeDir, "net.env"))
 				a.setStatus(StatusSnapshot{Settings: cur, Networks: []ZTNetwork{}, LastError: fmt.Sprintf("ZeroTier 进程退出，正在重试: %v", werr), UpdatedAt: nowRFC3339()})
 			default:
-				a.reconcile(ctx, home, cur, proc, &lastDev, &lastPolicy, joinAttempts)
+				a.reconcile(ctx, home, cur, proc, &lastDev, &lastFlags, joinAttempts)
 			}
 		} else if !lastStart.IsZero() && time.Since(lastStart) >= backoff {
 			// handled at the top of the next iteration; nothing else to do
@@ -243,7 +243,7 @@ func (a *App) Run(ctx context.Context) {
 	_ = os.Remove(filepath.Join(a.opt.RuntimeDir, "net.env"))
 }
 
-func (a *App) reconcile(ctx context.Context, home string, cur Settings, proc *exec.Cmd, lastDev *string, lastPolicy *bool, joinAttempts map[string]time.Time) {
+func (a *App) reconcile(ctx context.Context, home string, cur Settings, proc *exec.Cmd, lastDev *string, lastFlags *string, joinAttempts map[string]time.Time) {
 	now := nowRFC3339()
 
 	// 1) Local API readiness. First start generates an identity (10–30 s).
@@ -335,32 +335,31 @@ func (a *App) reconcile(ctx context.Context, home string, cur Settings, proc *ex
 	}
 
 	// 5) Publish net.env and drive hook scripts.
+	flags := hookFlags(cur)
 	switch {
 	case dev != "" && dev != *lastDev:
-		a.writeNetEnv(cur, dev)
+		a.writeNetEnv(cur, dev, nets)
 		if *lastDev != "" {
 			// Interface changed: tear the previous rules down first.
 			a.runHook(ctx, "net_down.sh")
 		}
 		a.runHook(ctx, "net_up.sh")
 		*lastDev = dev
-		*lastPolicy = cur.PolicyRouting
-		a.log.Printf("zt interface up: %s (lan_masq=%v policy=%v)", dev, cur.LanMasquerade, cur.PolicyRouting)
+		*lastFlags = flags
+		a.log.Printf("zt interface up: %s (lan_masq=%v lan_access_masq=%v policy=%v)", dev, cur.LanMasquerade, cur.LanAccessMasq, cur.PolicyRouting)
 	case dev == "" && *lastDev != "":
 		a.runHook(ctx, "net_down.sh")
 		_ = os.Remove(filepath.Join(a.opt.RuntimeDir, "net.env"))
 		*lastDev = ""
-		*lastPolicy = cur.PolicyRouting
+		*lastFlags = flags
 		a.log.Printf("zt interface removed")
 	case dev != "":
-		a.writeNetEnv(cur, dev)
-		if cur.PolicyRouting != *lastPolicy {
-			if cur.PolicyRouting {
-				a.runHook(ctx, "policy_sync.sh")
-			} else {
-				a.runHook(ctx, "policy_sync.sh", "clean")
-			}
-			*lastPolicy = cur.PolicyRouting
+		a.writeNetEnv(cur, dev, nets)
+		if flags != *lastFlags {
+			// NAT / policy options changed: net_up.sh rebuilds every chain
+			// idempotently (it also runs policy_sync sync or clean as needed).
+			a.runHook(ctx, "net_up.sh")
+			*lastFlags = flags
 		} else if cur.PolicyRouting {
 			a.runHook(ctx, "policy_sync.sh")
 		}
@@ -392,7 +391,7 @@ func (a *App) reconcile(ctx context.Context, home string, cur Settings, proc *ex
 	a.writeStatusTxt(st)
 }
 
-func (a *App) writeNetEnv(s Settings, dev string) {
+func (a *App) writeNetEnv(s Settings, dev string, nets []ZTNetwork) {
 	if a.opt.RuntimeDir == "" {
 		return
 	}
@@ -404,7 +403,12 @@ func (a *App) writeNetEnv(s Settings, dev string) {
 	if s.LanMasquerade {
 		masq = "1"
 	}
-	content := fmt.Sprintf("DEV=%s\nLAN_CIDR=%s\nLAN_MASQ=%s\nPOLICY=%s\n", dev, lanCIDR(a.opt.LanIP), masq, policy)
+	accessMasq := "0"
+	if s.LanAccessMasq {
+		accessMasq = "1"
+	}
+	content := fmt.Sprintf("DEV=%s\nLAN_CIDR=%s\nLAN_MASQ=%s\nLAN_ACCESS_MASQ=%s\nZT_CIDRS=%s\nPOLICY=%s\n",
+		dev, lanCIDR(a.opt.LanIP), masq, accessMasq, strings.Join(ztIPv4CIDRs(nets), ","), policy)
 	p := filepath.Join(a.opt.RuntimeDir, "net.env")
 	tmp := p + ".tmp"
 	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
@@ -508,6 +512,40 @@ func mergeEnv(base []string, overrides map[string]string) []string {
 	for _, k := range keys {
 		out = append(out, k+"="+overrides[k])
 	}
+	return out
+}
+
+// hookFlags captures every setting that changes what net_up.sh renders, so the
+// supervisor reruns the hook as soon as one of them is toggled.
+func hookFlags(s Settings) string {
+	return fmt.Sprintf("policy=%t,lan_masq=%t,lan_access_masq=%t", s.PolicyRouting, s.LanMasquerade, s.LanAccessMasq)
+}
+
+// ztIPv4CIDRs returns sorted, de-duplicated IPv4 network prefixes from the
+// ZeroTier networks' assigned addresses (e.g. 192.168.195.123/24 ->
+// 192.168.195.0/24). It scopes the zt->LAN SNAT rule to zt subnets only, so
+// unrelated forwarded traffic is never masqueraded.
+func ztIPv4CIDRs(nets []ZTNetwork) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, n := range nets {
+		for _, raw := range n.AssignedAddresses {
+			_, ipnet, err := net.ParseCIDR(strings.TrimSpace(raw))
+			if err != nil || ipnet.IP.To4() == nil {
+				continue
+			}
+			ones, _ := ipnet.Mask.Size()
+			if ones < 8 {
+				continue
+			}
+			s := ipnet.String()
+			if !seen[s] {
+				seen[s] = true
+				out = append(out, s)
+			}
+		}
+	}
+	sort.Strings(out)
 	return out
 }
 

@@ -111,6 +111,7 @@
     $("allowDns").checked = !!s.allow_dns;
     $("policyRouting").checked = !!s.policy_routing;
     $("lanMasquerade").checked = !!s.lan_masquerade;
+    $("lanAccessMasq").checked = !!s.lan_access_masq;
     $("port").value = s.primary_port || 9993;
   }
 
@@ -126,7 +127,8 @@
       allow_default: $("allowDefault").checked,
       allow_dns: $("allowDns").checked,
       policy_routing: $("policyRouting").checked,
-      lan_masquerade: $("lanMasquerade").checked
+      lan_masquerade: $("lanMasquerade").checked,
+      lan_access_masq: $("lanAccessMasq").checked
     };
   }
 
@@ -148,7 +150,7 @@
   }
 
   function init() {
-    ["networksInput", "allowManaged", "allowGlobal", "allowDefault", "allowDns", "policyRouting", "lanMasquerade", "port"].forEach(function (id) {
+    ["networksInput", "allowManaged", "allowGlobal", "allowDefault", "allowDns", "policyRouting", "lanMasquerade", "lanAccessMasq", "port"].forEach(function (id) {
       var el = $(id);
       el.addEventListener("input", function () { dirty = true; $("saved").textContent = ""; });
       el.addEventListener("change", function () { dirty = true; $("saved").textContent = ""; });

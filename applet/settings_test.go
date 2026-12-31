@@ -132,6 +132,60 @@ func TestLoadSettingsMissingFileReturnsDefaults(t *testing.T) {
 	}
 }
 
+func TestZtIPv4CIDRs(t *testing.T) {
+	nets := []ZTNetwork{
+		{AssignedAddresses: []string{"192.168.195.123/24", "fd00:1234::1/64"}},
+		{AssignedAddresses: []string{"10.147.17.5/24", "192.168.195.200/24", "bad", "0.0.0.0/0"}},
+	}
+	got := ztIPv4CIDRs(nets)
+	want := []string{"10.147.17.0/24", "192.168.195.0/24"}
+	if len(got) != len(want) {
+		t.Fatalf("ztIPv4CIDRs = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("ztIPv4CIDRs[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+	if out := ztIPv4CIDRs(nil); len(out) != 0 {
+		t.Errorf("nil nets = %v", out)
+	}
+}
+
+func TestHookFlagsTrackEveryHookSetting(t *testing.T) {
+	base := DefaultSettings()
+	changed := base
+	changed.LanAccessMasq = false
+	if hookFlags(base) == hookFlags(changed) {
+		t.Fatal("lan_access_masq change must alter hook flags")
+	}
+	changed = base
+	changed.LanMasquerade = true
+	if hookFlags(base) == hookFlags(changed) {
+		t.Fatal("lan_masquerade change must alter hook flags")
+	}
+	changed = base
+	changed.PolicyRouting = false
+	if hookFlags(base) == hookFlags(changed) {
+		t.Fatal("policy_routing change must alter hook flags")
+	}
+}
+
+func TestLoadSettingsDefaultsLanAccessMasqForOldFile(t *testing.T) {
+	dir := t.TempDir()
+	old := `{"networks":["8056c2e21c000001"],"primary_port":9993,"allow_managed":true,"lan_masquerade":false,"policy_routing":true}`
+	if err := os.WriteFile(SettingsPath(dir), []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadSettings(dir)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if !got.LanAccessMasq {
+		t.Fatal("missing lan_access_masq must default to true for upgraded settings")
+	}
+}
+
 func TestLanCIDR(t *testing.T) {
 	cases := map[string]string{
 		"192.168.5.1": "192.168.5.0/24",

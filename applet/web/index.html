@@ -52,6 +52,7 @@
         <label><input type="checkbox" id="allowDns"> 允许托管 DNS（可能改路由器 DNS，不建议）</label>
         <label><input type="checkbox" id="policyRouting"> 局域网设备访问对端网段（策略路由表 92 / pref 41）</label>
         <label><input type="checkbox" id="lanMasquerade"> 局域网访问 ZeroTier 对端时做源地址伪装（MASQUERADE）</label>
+        <label><input type="checkbox" id="lanAccessMasq"> 外部 ZeroTier 设备访问局域网时做源地址伪装（zt→LAN SNAT，等效 OpenWrt LAN 区域伪装，推荐开启）</label>
       </div>
       <label class="field small">
         <span>UDP 与本地 API 端口（默认 9993）</span>
@@ -67,7 +68,7 @@
       <ol>
         <li>在 ZeroTier Central 创建网络，把 16 位 Network ID 填入上方并保存；控制器会自动写入配置并加入网络。</li>
         <li>首次启动会生成设备身份（约 10–30 秒）；拿到 ZeroTier 地址后到 ZeroTier Central 勾选 <b>Authorize</b> 授权。</li>
-        <li>让外网设备访问家里局域网：在 ZeroTier Central 给该网络添加 Managed Route，例如 <code>192.168.5.0/24</code>（按实际 LAN 网段填写，经本机 ZT 地址转发）。</li>
+        <li>让外网设备访问家里局域网：在 ZeroTier Central 给该网络添加 Managed Route，例如 <code>192.168.5.0/24</code>（按实际 LAN 网段填写，经本机 ZT 地址转发）；保持「外部设备访问局域网伪装」开启，局域网设备就会把回包交给路由器。</li>
         <li>让局域网设备访问对端网段：保持「策略路由」开启，并把对端网段通过 ZeroTier 下发；若对端没有回程路由可再开启 MASQUERADE。</li>
         <li>本插件以高权限运行，但只操作 <code>zt*</code> 接口与 <code>ZTEPLUS_PLUG_ZEROTIER_*</code> 链，不改全局 <code>ip_forward</code>，不触碰原厂 FFE 硬件转发。</li>
       </ol>

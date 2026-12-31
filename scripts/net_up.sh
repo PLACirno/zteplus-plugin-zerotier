@@ -18,12 +18,16 @@ esac
 DEV=""
 LAN_CIDR=""
 LAN_MASQ="0"
+LAN_ACCESS_MASQ="0"
+ZT_CIDRS=""
 POLICY="1"
 
 read_env() {
   DEV="${RPKG_ZEROTIER_DEV:-}"
   LAN_CIDR=""
   LAN_MASQ="0"
+  LAN_ACCESS_MASQ="0"
+  ZT_CIDRS=""
   POLICY="1"
   if [ -f "$NET_ENV" ] && [ ! -L "$NET_ENV" ]; then
     while IFS='=' read -r k v; do
@@ -31,6 +35,8 @@ read_env() {
         DEV) DEV="$v" ;;
         LAN_CIDR) LAN_CIDR="$v" ;;
         LAN_MASQ) LAN_MASQ="$v" ;;
+        LAN_ACCESS_MASQ) LAN_ACCESS_MASQ="$v" ;;
+        ZT_CIDRS) ZT_CIDRS="$v" ;;
         POLICY) POLICY="$v" ;;
       esac
     done < "$NET_ENV"
@@ -127,6 +133,23 @@ if [ "${LAN_MASQ}" = "1" ] && [ -n "${LAN_CIDR}" ]; then
     *) iptables -t nat -A "${NAT_CHAIN}" -s "${LAN_CIDR}" -o "${DEV}" -j MASQUERADE 2>/dev/null || true ;;
   esac
 fi
+# OpenWrt "masquerade on the ZeroTier/LAN zone" equivalent: SNAT zt peer
+# traffic heading to the LAN bridge, so LAN devices always reply via the router
+# (even if their own gateway/firewall would reject the remote zt source).
+# Scoped to the zt subnets and the LAN bridge only, so no other forwarded or
+# router-originated traffic is affected.
+if [ "${LAN_ACCESS_MASQ}" = "1" ] && [ -n "${ZT_CIDRS}" ]; then
+  for cidr in $(printf '%s' "${ZT_CIDRS}" | tr ',' ' '); do
+    case "${cidr}" in
+      [0-9]*.[0-9]*.[0-9]*.[0-9]*/[0-9]|[0-9]*.[0-9]*.[0-9]*.[0-9]*/[0-9][0-9]) ;;
+      *) continue ;;
+    esac
+    case "${cidr}" in
+      *[!0-9./]*) continue ;;
+    esac
+    iptables -t nat -A "${NAT_CHAIN}" -s "${cidr}" -o "${LAN_BR}" -j MASQUERADE 2>/dev/null || true
+  done
+fi
 while iptables -t nat -D POSTROUTING -j "${NAT_CHAIN}" 2>/dev/null; do :; done
 iptables -t nat -I POSTROUTING 1 -j "${NAT_CHAIN}"
 
@@ -140,4 +163,4 @@ if [ -f "${SCRIPT_DIR}/policy_sync.sh" ]; then
   fi
 fi
 
-echo "zerotier net_up: applied on ${DEV} (lan_masq=${LAN_MASQ} policy=${POLICY})"
+echo "zerotier net_up: applied on ${DEV} (lan_masq=${LAN_MASQ} lan_access_masq=${LAN_ACCESS_MASQ} zt_cidrs=${ZT_CIDRS} policy=${POLICY})"

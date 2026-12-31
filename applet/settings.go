@@ -31,6 +31,11 @@ type Settings struct {
 	// LanMasquerade SNATs LAN-sourced traffic leaving through the zt device so
 	// remote peers do not need a return route to the home LAN.
 	LanMasquerade bool `json:"lan_masquerade"`
+	// LanAccessMasq SNATs ZeroTier peer traffic entering zt* and leaving for
+	// the LAN bridge, so LAN devices always reply through the router. This is
+	// the OpenWrt "masquerade on the ZeroTier/LAN zone" equivalent that lets
+	// external ZeroTier clients reach LAN devices reliably.
+	LanAccessMasq bool `json:"lan_access_masq"`
 	// PolicyRouting mirrors the routes currently installed on the zt device
 	// into a dedicated table (92) with "iif br0" rule pref 41, so LAN clients
 	// can reach peer networks despite stock dual-WAN fwmark routing.
@@ -45,6 +50,7 @@ func DefaultSettings() Settings {
 		Networks:      []string{},
 		PrimaryPort:   9993,
 		AllowManaged:  true,
+		LanAccessMasq: true,
 		PolicyRouting: true,
 	}
 }

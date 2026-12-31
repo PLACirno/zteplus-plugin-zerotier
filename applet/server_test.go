@@ -66,7 +66,7 @@ func TestAPISettingsRoundTrip(t *testing.T) {
 	srv := httptest.NewServer(app.Handler())
 	defer srv.Close()
 
-	body := `{"networks":[" 8056C2E21C000001 "],"primary_port":9994,"allow_managed":true,"allow_global":false,"allow_default":false,"allow_dns":false,"policy_routing":true,"lan_masquerade":true}`
+	body := `{"networks":[" 8056C2E21C000001 "],"primary_port":9994,"allow_managed":true,"allow_global":false,"allow_default":false,"allow_dns":false,"policy_routing":true,"lan_masquerade":true,"lan_access_masq":false}`
 	resp, err := http.Post(srv.URL+"/api/settings", "application/json", strings.NewReader(body))
 	if err != nil {
 		t.Fatalf("post settings: %v", err)
@@ -77,7 +77,7 @@ func TestAPISettingsRoundTrip(t *testing.T) {
 		t.Fatalf("post settings code=%d body=%s", resp.StatusCode, raw)
 	}
 	got := app.Settings()
-	if len(got.Networks) != 1 || got.Networks[0] != "8056c2e21c000001" || got.PrimaryPort != 9994 || !got.LanMasquerade {
+	if len(got.Networks) != 1 || got.Networks[0] != "8056c2e21c000001" || got.PrimaryPort != 9994 || !got.LanMasquerade || got.LanAccessMasq {
 		t.Fatalf("settings not applied: %+v", got)
 	}
 	persisted, err := LoadSettings(app.opt.DataDir)
