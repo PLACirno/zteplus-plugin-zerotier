@@ -153,6 +153,13 @@ fi
 while iptables -t nat -D POSTROUTING -j "${NAT_CHAIN}" 2>/dev/null; do :; done
 iptables -t nat -I POSTROUTING 1 -j "${NAT_CHAIN}"
 
+# Make sure the managed IPv4 addresses / gateway routes are on the interface
+# even when the bundled ZeroTier 1.4.6 kernel failed to apply them itself.
+# Runs before policy_sync.sh so the new routes get mirrored into table 92.
+if [ -f "${SCRIPT_DIR}/addr_sync.sh" ]; then
+  sh "${SCRIPT_DIR}/addr_sync.sh" || echo "zerotier net_up: addr_sync failed" >&2
+fi
+
 # Policy routing so LAN devices can reach peer networks despite stock
 # dual-WAN fwmark rules (see policy_sync.sh).
 if [ -f "${SCRIPT_DIR}/policy_sync.sh" ]; then

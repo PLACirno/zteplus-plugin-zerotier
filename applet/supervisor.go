@@ -2,7 +2,6 @@ package applet
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log"
 	"net"
@@ -31,19 +30,20 @@ type Options struct {
 
 // StatusSnapshot is what the web UI / API sees.
 type StatusSnapshot struct {
-	Running      bool        `json:"running"`
-	Ready        bool        `json:"ready"`
-	Address      string      `json:"address"`
-	Online       bool        `json:"online"`
-	Version      string      `json:"version"`
-	Interface    string      `json:"interface"`
-	PolicyActive bool        `json:"policy_active"`
-	Networks     []ZTNetwork `json:"networks"`
-	PeerCount    int         `json:"peer_count"`
-	Settings     Settings    `json:"settings"`
-	LastError    string      `json:"last_error"`
-	Hint         string      `json:"hint"`
-	UpdatedAt    string      `json:"updated_at"`
+	Running      bool          `json:"running"`
+	Ready        bool          `json:"ready"`
+	Address      string        `json:"address"`
+	Online       bool          `json:"online"`
+	Version      string        `json:"version"`
+	Interface    string        `json:"interface"`
+	PolicyActive bool          `json:"policy_active"`
+	Networks     []ZTNetwork   `json:"networks"`
+	PeerCount    int           `json:"peer_count"`
+	Planet       *PlanetStatus `json:"planet,omitempty"`
+	Settings     Settings      `json:"settings"`
+	LastError    string        `json:"last_error"`
+	Hint         string        `json:"hint"`
+	UpdatedAt    string        `json:"updated_at"`
 }
 
 // App owns settings, the ZeroTier supervisor and the HTTP API.
@@ -51,9 +51,22 @@ type App struct {
 	opt Options
 	log *log.Logger
 
+	// restartCh asks the supervisor to restart zerotier-one (used when the
+	// private planet is restored to the built-in Earth roots: removing the
+	// file is not detected by SyncPlanet).
+	restartCh chan struct{}
+
 	mu       sync.RWMutex
 	settings Settings
 	status   StatusSnapshot
+}
+
+// requestRestart wakes the supervisor so it restarts zerotier-one promptly.
+func (a *App) requestRestart() {
+	select {
+	case a.restartCh <- struct{}{}:
+	default:
+	}
 }
 
 // NewApp loads persisted settings and prepares the initial status.
@@ -61,7 +74,7 @@ func NewApp(opt Options, logger *log.Logger) *App {
 	if logger == nil {
 		logger = log.New(os.Stderr, "zerotier: ", log.LstdFlags)
 	}
-	a := &App{opt: opt, log: logger}
+	a := &App{opt: opt, log: logger, restartCh: make(chan struct{}, 1)}
 	s, err := LoadSettings(opt.DataDir)
 	if err != nil {
 		logger.Printf("load settings failed, using defaults: %v", err)
@@ -112,6 +125,22 @@ func (a *App) UpdateSettings(in Settings) (Settings, error) {
 	return clean, nil
 }
 
+// Peers queries the kernel for its current peer table on demand
+// (`zerotier-cli -j listpeers`) so the web UI can refresh node state without
+// waiting for the supervisor's reconcile tick.
+func (a *App) Peers(ctx context.Context) ([]ZTPeer, error) {
+	home := filepath.Join(a.opt.DataDir, "zerotier-one")
+	out, err := runZTCLI(ctx, a.opt.ZTBinary, home, 5*time.Second, "listpeers")
+	if err != nil {
+		return nil, fmt.Errorf("读取对端列表失败: %w", err)
+	}
+	peers, err := parseZTPeers(out)
+	if err != nil {
+		return nil, fmt.Errorf("解析对端列表失败: %w", err)
+	}
+	return peers, nil
+}
+
 func (a *App) setStatus(st StatusSnapshot) {
 	a.mu.Lock()
 	st.Settings = a.settings
@@ -136,7 +165,7 @@ func nextBackoff(d time.Duration) time.Duration {
 func (a *App) Run(ctx context.Context) {
 	home := filepath.Join(a.opt.DataDir, "zerotier-one")
 	if err := os.MkdirAll(home, 0o700); err != nil {
-		a.setStatus(StatusSnapshot{Settings: a.Settings(), Networks: []ZTNetwork{}, LastError: "创建数据目录失败: " + err.Error(), UpdatedAt: nowRFC3339()})
+		a.setStatus(StatusSnapshot{Settings: a.Settings(), Networks: []ZTNetwork{}, Planet: a.buildPlanetStatus(home, false, ZTInfo{}), LastError: "创建数据目录失败: " + err.Error(), UpdatedAt: nowRFC3339()})
 		a.log.Printf("mkdir %s: %v", home, err)
 		return
 	}
@@ -145,13 +174,14 @@ func (a *App) Run(ctx context.Context) {
 	}
 
 	var (
-		proc         *exec.Cmd
-		exitCh       chan error
-		backoff      = time.Second
-		lastStart    time.Time
-		lastDev      string
-		lastFlags    string
-		joinAttempts = map[string]time.Time{}
+		proc          *exec.Cmd
+		exitCh        chan error
+		backoff       = time.Second
+		lastStart     time.Time
+		lastDev       string
+		lastFlags     string
+		lastPlanetErr string
+		joinAttempts  = map[string]time.Time{}
 	)
 
 	stopChild := func() {
@@ -169,6 +199,20 @@ func (a *App) Run(ctx context.Context) {
 		proc, exitCh = nil, nil
 	}
 
+	// resetIface tears down what net_up.sh published for the zt interface.
+	// Used whenever zerotier-one is about to be restarted or has exited: the
+	// tap device goes away with the process, and the next interface (often
+	// the same name) must trigger net_up.sh again to set per-interface sysctls
+	// and hooks.
+	resetIface := func() {
+		if lastDev != "" {
+			a.runHook(ctx, "net_down.sh")
+			lastDev = ""
+		}
+		lastFlags = ""
+		_ = os.Remove(filepath.Join(a.opt.RuntimeDir, "net.env"))
+	}
+
 	for {
 		if ctx.Err() != nil {
 			break
@@ -183,7 +227,41 @@ func (a *App) Run(ctx context.Context) {
 		if changed && proc != nil && time.Since(lastStart) > 5*time.Second {
 			a.log.Printf("local.conf changed; restarting zerotier-one")
 			stopChild()
+			resetIface()
 			lastStart = time.Time{}
+		}
+
+		// Mirror the uploaded private planet (if any) into ZeroTier's home
+		// directory. Like local.conf, the planet file is only read at start, so
+		// any change requires a restart. A broken file is logged once per
+		// distinct error to avoid spamming the log every tick.
+		_, planetChanged, perr := SyncPlanet(a.opt.DataDir, home)
+		if perr != nil {
+			if perr.Error() != lastPlanetErr {
+				a.log.Printf("sync planet: %v", perr)
+				lastPlanetErr = perr.Error()
+			}
+		} else {
+			lastPlanetErr = ""
+		}
+		if planetChanged && proc != nil {
+			a.log.Printf("planet file changed; restarting zerotier-one")
+			stopChild()
+			resetIface()
+			lastStart = time.Time{}
+		}
+
+		// Explicit restart request (restoring the official Earth roots removes
+		// files instead of changing them, which SyncPlanet cannot detect).
+		select {
+		case <-a.restartCh:
+			if proc != nil {
+				a.log.Printf("restart requested; restarting zerotier-one")
+				stopChild()
+				resetIface()
+				lastStart = time.Time{}
+			}
+		default:
 		}
 
 		if proc == nil && (lastStart.IsZero() || time.Since(lastStart) >= backoff) {
@@ -194,7 +272,7 @@ func (a *App) Run(ctx context.Context) {
 			cmd.SysProcAttr = childProcAttr()
 			if err := cmd.Start(); err != nil {
 				a.log.Printf("start zerotier-one: %v", err)
-				a.setStatus(StatusSnapshot{Settings: cur, Networks: []ZTNetwork{}, LastError: "启动 ZeroTier 失败: " + err.Error(), UpdatedAt: nowRFC3339()})
+				a.setStatus(StatusSnapshot{Settings: cur, Networks: []ZTNetwork{}, Planet: a.buildPlanetStatus(home, false, ZTInfo{}), LastError: "启动 ZeroTier 失败: " + err.Error(), UpdatedAt: nowRFC3339()})
 				lastStart = time.Now()
 				backoff = nextBackoff(backoff)
 			} else {
@@ -214,12 +292,8 @@ func (a *App) Run(ctx context.Context) {
 				proc, exitCh = nil, nil
 				lastStart = time.Now()
 				backoff = nextBackoff(backoff)
-				if lastDev != "" {
-					a.runHook(ctx, "net_down.sh")
-					lastDev = ""
-				}
-				_ = os.Remove(filepath.Join(a.opt.RuntimeDir, "net.env"))
-				a.setStatus(StatusSnapshot{Settings: cur, Networks: []ZTNetwork{}, LastError: fmt.Sprintf("ZeroTier 进程退出，正在重试: %v", werr), UpdatedAt: nowRFC3339()})
+				resetIface()
+				a.setStatus(StatusSnapshot{Settings: cur, Networks: []ZTNetwork{}, Planet: a.buildPlanetStatus(home, false, ZTInfo{}), LastError: fmt.Sprintf("ZeroTier 进程退出，正在重试: %v", werr), UpdatedAt: nowRFC3339()})
 			default:
 				a.reconcile(ctx, home, cur, proc, &lastDev, &lastFlags, joinAttempts)
 			}
@@ -251,6 +325,7 @@ func (a *App) reconcile(ctx context.Context, home string, cur Settings, proc *ex
 	if err != nil {
 		st := StatusSnapshot{
 			Running: true, Ready: false, Settings: cur, Networks: []ZTNetwork{},
+			Planet:    a.buildPlanetStatus(home, false, ZTInfo{}),
 			Interface: *lastDev, Hint: "等待 ZeroTier 本地 API 就绪（首次启动生成设备身份可能需要 10–30 秒）",
 			UpdatedAt: now,
 		}
@@ -328,17 +403,17 @@ func (a *App) reconcile(ctx context.Context, home string, cur Settings, proc *ex
 	// 4) Peer count (best effort).
 	peers := 0
 	if out, e := runZTCLI(ctx, a.opt.ZTBinary, home, 5*time.Second, "listpeers"); e == nil {
-		var raw []json.RawMessage
-		if json.Unmarshal(bytesTrim(out), &raw) == nil {
-			peers = len(raw)
+		if list, perr := parseZTPeers(out); perr == nil {
+			peers = len(list)
 		}
 	}
 
 	// 5) Publish net.env and drive hook scripts.
 	flags := hookFlags(cur)
+	var routeWarn []string
 	switch {
 	case dev != "" && dev != *lastDev:
-		a.writeNetEnv(cur, dev, nets)
+		routeWarn = a.writeNetEnv(cur, dev, nets)
 		if *lastDev != "" {
 			// Interface changed: tear the previous rules down first.
 			a.runHook(ctx, "net_down.sh")
@@ -354,14 +429,22 @@ func (a *App) reconcile(ctx context.Context, home string, cur Settings, proc *ex
 		*lastFlags = flags
 		a.log.Printf("zt interface removed")
 	case dev != "":
-		a.writeNetEnv(cur, dev, nets)
+		routeWarn = a.writeNetEnv(cur, dev, nets)
 		if flags != *lastFlags {
 			// NAT / policy options changed: net_up.sh rebuilds every chain
-			// idempotently (it also runs policy_sync sync or clean as needed).
+			// idempotently (it also runs addr_sync.sh and policy_sync sync or
+			// clean as needed).
 			a.runHook(ctx, "net_up.sh")
 			*lastFlags = flags
-		} else if cur.PolicyRouting {
-			a.runHook(ctx, "policy_sync.sh")
+		} else {
+			// Re-apply managed IPv4 addresses/routes every tick: the bundled
+			// ZeroTier 1.4.6 kernel can silently skip them, and an interface
+			// recreated under the same name (kernel restart) comes back
+			// without them.
+			a.runHook(ctx, "addr_sync.sh")
+			if cur.PolicyRouting {
+				a.runHook(ctx, "policy_sync.sh")
+			}
 		}
 	}
 
@@ -370,7 +453,20 @@ func (a *App) reconcile(ctx context.Context, home string, cur Settings, proc *ex
 	case len(cur.Networks) == 0:
 		hint = "尚未配置网络：在上方填入 Network ID（16 位十六进制）并保存"
 	case dev == "":
-		hint = "已提交加入，等待网络配置下发并创建 zt 接口；私有网络需先在 ZeroTier Central 授权本设备"
+		hint = "已提交加入，等待网络配置下发并创建 zt 接口；私有网络需先在控制器中授权本设备"
+	}
+	if len(routeWarn) > 0 {
+		w := "托管路由提示：" + strings.Join(routeWarn, "；")
+		if hint == "" {
+			hint = w
+		} else {
+			hint += "；" + w
+		}
+	}
+
+	ps := a.buildPlanetStatus(home, true, info)
+	if opErr == "" && ps.Configured && ps.Info != nil && !ps.Active {
+		opErr = "私有 planet 未生效：内核当前仍使用官方根服务器（可能与该 planet 或 ZeroTier 1.4.6 内核不兼容）"
 	}
 
 	st := StatusSnapshot{
@@ -383,6 +479,7 @@ func (a *App) reconcile(ctx context.Context, home string, cur Settings, proc *ex
 		PolicyActive: dev != "" && cur.PolicyRouting,
 		Networks:     nets,
 		PeerCount:    peers,
+		Planet:       ps,
 		LastError:    opErr,
 		Hint:         hint,
 		UpdatedAt:    now,
@@ -391,9 +488,36 @@ func (a *App) reconcile(ctx context.Context, home string, cur Settings, proc *ex
 	a.writeStatusTxt(st)
 }
 
-func (a *App) writeNetEnv(s Settings, dev string, nets []ZTNetwork) {
+// buildPlanetStatus merges the configured private planet (if any) with what
+// the ZeroTier kernel reports in `info`. ready is false while the local API is
+// not answering yet, in which case the kernel fields stay empty.
+func (a *App) buildPlanetStatus(home string, ready bool, info ZTInfo) *PlanetStatus {
+	ps := &PlanetStatus{}
+	cfg, source, err := LoadPlanetInfo(a.opt.DataDir, home)
+	if err != nil {
+		ps.Configured = source != ""
+		ps.Source = source
+		ps.Error = err.Error()
+	} else if cfg != nil {
+		ps.Configured = true
+		ps.Source = source
+		ps.Info = cfg
+	}
+	if ready {
+		ps.KernelWorldID = fmt.Sprintf("%016x", info.PlanetWorldID)
+		ps.KernelTimestamp = info.PlanetWorldTimestamp
+		ps.Active = ps.Configured && ps.Info != nil &&
+			info.PlanetWorldID == ps.Info.worldID &&
+			info.PlanetWorldTimestamp == ps.Info.Timestamp
+	}
+	return ps
+}
+
+// writeNetEnv publishes the hook environment (net.env) and returns warnings
+// about managed routes that were intentionally not handed to addr_sync.sh.
+func (a *App) writeNetEnv(s Settings, dev string, nets []ZTNetwork) []string {
 	if a.opt.RuntimeDir == "" {
-		return
+		return nil
 	}
 	policy := "0"
 	if s.PolicyRouting {
@@ -407,17 +531,21 @@ func (a *App) writeNetEnv(s Settings, dev string, nets []ZTNetwork) {
 	if s.LanAccessMasq {
 		accessMasq = "1"
 	}
-	content := fmt.Sprintf("DEV=%s\nLAN_CIDR=%s\nLAN_MASQ=%s\nLAN_ACCESS_MASQ=%s\nZT_CIDRS=%s\nPOLICY=%s\n",
-		dev, lanCIDR(a.opt.LanIP), masq, accessMasq, strings.Join(ztIPv4CIDRs(nets), ","), policy)
+	lan := lanCIDR(a.opt.LanIP)
+	addrs := ztManagedAddrs(s, nets)
+	routes, warnings := ztManagedRoutes(s, nets, addrs, lan)
+	content := fmt.Sprintf("DEV=%s\nLAN_CIDR=%s\nLAN_MASQ=%s\nLAN_ACCESS_MASQ=%s\nZT_CIDRS=%s\nZT_ADDRS=%s\nZT_ROUTES=%s\nPOLICY=%s\n",
+		dev, lan, masq, accessMasq, strings.Join(ztIPv4CIDRs(nets), ","), strings.Join(addrs, ","), strings.Join(routes, ";"), policy)
 	p := filepath.Join(a.opt.RuntimeDir, "net.env")
 	tmp := p + ".tmp"
 	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
 		a.log.Printf("write net.env: %v", err)
-		return
+		return warnings
 	}
 	if err := os.Rename(tmp, p); err != nil {
 		a.log.Printf("rename net.env: %v", err)
 	}
+	return warnings
 }
 
 func (a *App) writeStatusTxt(st StatusSnapshot) {
@@ -443,6 +571,7 @@ func (a *App) writeStatusTxt(st StatusSnapshot) {
 	}
 	fmt.Fprintf(&b, "  接口: %s\n", orDash(st.Interface))
 	fmt.Fprintf(&b, "  策略路由: %s\n", onOff(st.PolicyActive))
+	b.WriteString(planetStatusText(st.Planet))
 	if len(st.Networks) == 0 {
 		b.WriteString("  网络: （无）\n")
 	} else {
@@ -563,10 +692,6 @@ func lanCIDR(ip string) string {
 	return fmt.Sprintf("%d.%d.%d.0/24", v4[0], v4[1], v4[2])
 }
 
-func bytesTrim(b []byte) []byte {
-	return []byte(strings.TrimSpace(string(b)))
-}
-
 func nowRFC3339() string { return time.Now().UTC().Format(time.RFC3339) }
 
 func orDash(s string) string {
@@ -574,6 +699,40 @@ func orDash(s string) string {
 		return "—"
 	}
 	return s
+}
+
+// planetStatusText renders the root-server state for status.txt.
+func planetStatusText(ps *PlanetStatus) string {
+	if ps == nil {
+		return ""
+	}
+	var b strings.Builder
+	switch {
+	case ps.Error != "":
+		fmt.Fprintf(&b, "  根服务器: 私有 Planet 配置错误: %s\n", ps.Error)
+	case ps.Configured && ps.Info != nil:
+		state := "等待内核重启"
+		if ps.Active {
+			state = "已生效"
+		} else if ps.KernelWorldID != "" {
+			state = "未生效（内核仍为官方 Earth）"
+		}
+		fmt.Fprintf(&b, "  根服务器: 私有 Planet（world=%s，ts=%d，%s）\n", ps.Info.WorldID, ps.Info.Timestamp, state)
+		for _, r := range ps.Info.Roots {
+			eps := strings.Join(r.Endpoints, ", ")
+			if eps == "" {
+				eps = "（无稳定端点）"
+			}
+			fmt.Fprintf(&b, "    - root %s  %s\n", r.Address, eps)
+		}
+	default:
+		if ps.KernelWorldID != "" {
+			fmt.Fprintf(&b, "  根服务器: 官方 Earth（planetWorldId=%s）\n", ps.KernelWorldID)
+		} else {
+			b.WriteString("  根服务器: 官方 Earth\n")
+		}
+	}
+	return b.String()
 }
 
 func onOff(b bool) string {

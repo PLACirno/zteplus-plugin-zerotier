@@ -3,9 +3,13 @@ package applet
 import (
 	"embed"
 	"encoding/json"
+	"errors"
+	"io"
 	"io/fs"
 	"net/http"
+	"path/filepath"
 	"strings"
+	"time"
 )
 
 //go:embed web/index.html web/app.js web/style.css
@@ -25,6 +29,8 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("/api/health", a.handleHealth)
 	mux.HandleFunc("/api/status", a.handleStatus)
 	mux.HandleFunc("/api/settings", a.handleSettings)
+	mux.HandleFunc("/api/planet", a.handlePlanet)
+	mux.HandleFunc("/api/peers", a.handlePeers)
 	mux.HandleFunc("/", a.handleStatic)
 
 	const prefix = "/api/v1/rpkg-ui/zerotier"
@@ -77,6 +83,68 @@ func (a *App) handleSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "settings": clean})
+}
+
+// handlePlanet manages the private root server ("planet") file:
+//
+//	GET    /api/planet  -> current PlanetStatus (same object as in /api/status)
+//	POST   /api/planet  -> body is the raw planet file; validated, stored and
+//	                       synced to ZeroTier's home dir, then the kernel restarts
+//	DELETE /api/planet  -> remove the private planet and restore official Earth
+func (a *App) handlePlanet(w http.ResponseWriter, r *http.Request) {
+	home := filepath.Join(a.opt.DataDir, "zerotier-one")
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "planet": a.Snapshot().Planet})
+	case http.MethodPost:
+		r.Body = http.MaxBytesReader(w, r.Body, planetMaxSize)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			var mbe *http.MaxBytesError
+			if errors.As(err, &mbe) {
+				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"ok": false, "error": "planet 文件过大（上限 64 KiB）"})
+				return
+			}
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "读取上传内容失败: " + err.Error()})
+			return
+		}
+		info, err := SavePlanet(a.opt.DataDir, body)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "planet": info})
+	case http.MethodDelete:
+		removed, err := RemovePlanet(a.opt.DataDir, home)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "删除 planet 失败: " + err.Error()})
+			return
+		}
+		if removed {
+			a.requestRestart()
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "removed": removed})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+	}
+}
+
+// handlePeers returns the kernel's current peer table, queried fresh on every
+// request so the UI's refresh button always shows live node state.
+//
+//	GET /api/peers -> {ok, peers: [...], updated_at}
+func (a *App) handlePeers(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	peers, err := a.Peers(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	views := BuildZTPeerViews(peers, time.Now().UnixMilli())
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "peers": views, "updated_at": nowRFC3339()})
 }
 
 func (a *App) handleStatic(w http.ResponseWriter, r *http.Request) {

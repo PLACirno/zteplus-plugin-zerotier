@@ -32,7 +32,34 @@
   </section>
 
   <section class="card">
+    <h2>根服务器（Planet）</h2>
+    <dl class="grid">
+      <div><dt>当前根服务器</dt><dd id="planetMode">—</dd></div>
+      <div><dt>内核 planetWorldId</dt><dd id="planetKernelId">—</dd></div>
+      <div><dt>内核 planetWorldTimestamp</dt><dd id="planetKernelTs">—</dd></div>
+      <div><dt>私有 planet World ID</dt><dd id="planetWorldId">—</dd></div>
+      <div><dt>私有 planet 时间戳（文件内）</dt><dd id="planetTs">—</dd></div>
+      <div><dt>私有 planet 来源</dt><dd id="planetSource">—</dd></div>
+    </dl>
+    <div id="planetRoots" class="nets planet-roots" hidden></div>
+    <p id="planetErr" class="banner err" hidden></p>
+    <div class="planet-form">
+      <label class="field">
+        <span>上传私服 planet 文件（ZeroTier World 格式，文件名任意）</span>
+        <input type="file" id="planetFile">
+      </label>
+      <div class="actions">
+        <button type="button" id="planetUpload" class="btn primary">上传并应用</button>
+        <button type="button" id="planetRestore" class="btn">恢复官方 Earth</button>
+        <span id="planetMsg" class="muted"></span>
+      </div>
+    </div>
+    <p class="muted planet-note">上传后控制器会把 planet 同步到 ZeroTier 数据目录并自动重启内核；「恢复官方 Earth」会删除私有 planet 并重启。也可把 planet 文件手工放到数据目录的 <code>zerotier-one/planet</code>（显示为“手工放置”）。时间戳取自 planet 文件头内记录的更新时间（Unix 毫秒，按浏览器本地时区显示），不是上传时间；沿用旧模板生成的私服 planet 可能仍为 2019 年，只要与内核 <code>planetWorldTimestamp</code> 一致即说明已正确加载。</p>
+  </section>
+
+  <section class="card">
     <h2>已加入的网络</h2>
+    <p class="muted nets-tip">点击网络条目可展开查看托管路由与对端（peers）节点，展开后可手动刷新最新状态。</p>
     <div id="networks" class="nets">
       <p class="muted">暂无网络</p>
     </div>
@@ -66,9 +93,10 @@
     <details class="help">
       <summary>使用说明</summary>
       <ol>
-        <li>在 ZeroTier Central 创建网络，把 16 位 Network ID 填入上方并保存；控制器会自动写入配置并加入网络。</li>
-        <li>首次启动会生成设备身份（约 10–30 秒）；拿到 ZeroTier 地址后到 ZeroTier Central 勾选 <b>Authorize</b> 授权。</li>
-        <li>让外网设备访问家里局域网：在 ZeroTier Central 给该网络添加 Managed Route，例如 <code>192.168.5.0/24</code>（按实际 LAN 网段填写，经本机 ZT 地址转发）；保持「外部设备访问局域网伪装」开启，局域网设备就会把回包交给路由器。</li>
+        <li>在 ZeroTier Central 或自建控制器创建网络，把 16 位 Network ID 填入上方并保存；控制器会自动写入配置并加入网络。</li>
+        <li>首次启动会生成设备身份（约 10–30 秒）；拿到 ZeroTier 地址后到 ZeroTier Central（或自建控制器）勾选 <b>Authorize</b> 授权。</li>
+        <li>私服根服务器：在上方「根服务器（Planet）」上传 ZeroTier 私服 planet 文件并点「上传并应用」，内核会自动重启并改用该根服务器；状态卡显示“已生效”即表示 <code>planetWorldId</code> 与时间戳都与上传的 planet 一致。点「恢复官方 Earth」可切回官方根。</li>
+        <li>让外网设备访问家里局域网：在控制器给该网络添加 Managed Route，例如 <code>192.168.5.0/24</code>（按实际 LAN 网段填写，经本机 ZT 地址转发）；保持「外部设备访问局域网伪装」开启，局域网设备就会把回包交给路由器。</li>
         <li>让局域网设备访问对端网段：保持「策略路由」开启，并把对端网段通过 ZeroTier 下发；若对端没有回程路由可再开启 MASQUERADE。</li>
         <li>本插件以高权限运行，但只操作 <code>zt*</code> 接口与 <code>ZTEPLUS_PLUG_ZEROTIER_*</code> 链，不改全局 <code>ip_forward</code>，不触碰原厂 FFE 硬件转发。</li>
       </ol>
