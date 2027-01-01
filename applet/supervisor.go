@@ -396,9 +396,10 @@ func (a *App) reconcile(ctx context.Context, home string, cur Settings, proc *ex
 
 	// 5) Publish net.env and drive hook scripts.
 	flags := hookFlags(cur)
+	var routeWarn []string
 	switch {
 	case dev != "" && dev != *lastDev:
-		a.writeNetEnv(cur, dev, nets)
+		routeWarn = a.writeNetEnv(cur, dev, nets)
 		if *lastDev != "" {
 			// Interface changed: tear the previous rules down first.
 			a.runHook(ctx, "net_down.sh")
@@ -414,14 +415,22 @@ func (a *App) reconcile(ctx context.Context, home string, cur Settings, proc *ex
 		*lastFlags = flags
 		a.log.Printf("zt interface removed")
 	case dev != "":
-		a.writeNetEnv(cur, dev, nets)
+		routeWarn = a.writeNetEnv(cur, dev, nets)
 		if flags != *lastFlags {
 			// NAT / policy options changed: net_up.sh rebuilds every chain
-			// idempotently (it also runs policy_sync sync or clean as needed).
+			// idempotently (it also runs addr_sync.sh and policy_sync sync or
+			// clean as needed).
 			a.runHook(ctx, "net_up.sh")
 			*lastFlags = flags
-		} else if cur.PolicyRouting {
-			a.runHook(ctx, "policy_sync.sh")
+		} else {
+			// Re-apply managed IPv4 addresses/routes every tick: the bundled
+			// ZeroTier 1.4.6 kernel can silently skip them, and an interface
+			// recreated under the same name (kernel restart) comes back
+			// without them.
+			a.runHook(ctx, "addr_sync.sh")
+			if cur.PolicyRouting {
+				a.runHook(ctx, "policy_sync.sh")
+			}
 		}
 	}
 
@@ -431,6 +440,14 @@ func (a *App) reconcile(ctx context.Context, home string, cur Settings, proc *ex
 		hint = "尚未配置网络：在上方填入 Network ID（16 位十六进制）并保存"
 	case dev == "":
 		hint = "已提交加入，等待网络配置下发并创建 zt 接口；私有网络需先在控制器中授权本设备"
+	}
+	if len(routeWarn) > 0 {
+		w := "托管路由提示：" + strings.Join(routeWarn, "；")
+		if hint == "" {
+			hint = w
+		} else {
+			hint += "；" + w
+		}
 	}
 
 	ps := a.buildPlanetStatus(home, true, info)
@@ -482,9 +499,11 @@ func (a *App) buildPlanetStatus(home string, ready bool, info ZTInfo) *PlanetSta
 	return ps
 }
 
-func (a *App) writeNetEnv(s Settings, dev string, nets []ZTNetwork) {
+// writeNetEnv publishes the hook environment (net.env) and returns warnings
+// about managed routes that were intentionally not handed to addr_sync.sh.
+func (a *App) writeNetEnv(s Settings, dev string, nets []ZTNetwork) []string {
 	if a.opt.RuntimeDir == "" {
-		return
+		return nil
 	}
 	policy := "0"
 	if s.PolicyRouting {
@@ -498,17 +517,21 @@ func (a *App) writeNetEnv(s Settings, dev string, nets []ZTNetwork) {
 	if s.LanAccessMasq {
 		accessMasq = "1"
 	}
-	content := fmt.Sprintf("DEV=%s\nLAN_CIDR=%s\nLAN_MASQ=%s\nLAN_ACCESS_MASQ=%s\nZT_CIDRS=%s\nPOLICY=%s\n",
-		dev, lanCIDR(a.opt.LanIP), masq, accessMasq, strings.Join(ztIPv4CIDRs(nets), ","), policy)
+	lan := lanCIDR(a.opt.LanIP)
+	addrs := ztManagedAddrs(s, nets)
+	routes, warnings := ztManagedRoutes(s, nets, addrs, lan)
+	content := fmt.Sprintf("DEV=%s\nLAN_CIDR=%s\nLAN_MASQ=%s\nLAN_ACCESS_MASQ=%s\nZT_CIDRS=%s\nZT_ADDRS=%s\nZT_ROUTES=%s\nPOLICY=%s\n",
+		dev, lan, masq, accessMasq, strings.Join(ztIPv4CIDRs(nets), ","), strings.Join(addrs, ","), strings.Join(routes, ";"), policy)
 	p := filepath.Join(a.opt.RuntimeDir, "net.env")
 	tmp := p + ".tmp"
 	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
 		a.log.Printf("write net.env: %v", err)
-		return
+		return warnings
 	}
 	if err := os.Rename(tmp, p); err != nil {
 		a.log.Printf("rename net.env: %v", err)
 	}
+	return warnings
 }
 
 func (a *App) writeStatusTxt(st StatusSnapshot) {
