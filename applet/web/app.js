@@ -103,19 +103,32 @@
     return wrap;
   }
 
+  function pad2(n) { return (n < 10 ? "0" : "") + n; }
+
+  function tzLabel(d) {
+    // getTimezoneOffset returns minutes behind UTC (UTC+8 -> -480).
+    var off = -d.getTimezoneOffset();
+    if (off === 0) return "UTC";
+    var sign = off > 0 ? "+" : "-";
+    var abs = Math.abs(off);
+    var h = Math.floor(abs / 60);
+    var m = abs % 60;
+    return "UTC" + sign + h + (m ? ":" + pad2(m) : "");
+  }
+
   function formatMs(ms) {
     if (!ms) return "";
     var d = new Date(Number(ms));
     if (isNaN(d.getTime())) return "";
-    function pad(n) { return (n < 10 ? "0" : "") + n; }
-    return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " +
-      pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds());
+    return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " +
+      pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds());
   }
 
   function formatTs(ms) {
     if (!ms) return "—";
+    var d = new Date(Number(ms));
     var t = formatMs(ms);
-    return t ? (String(ms) + "（" + t + "）") : String(ms);
+    return t ? (String(ms) + "（" + t + " " + tzLabel(d) + "）") : String(ms);
   }
 
   function planetModeText(p) {

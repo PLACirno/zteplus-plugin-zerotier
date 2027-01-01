@@ -38,7 +38,7 @@
       <div><dt>内核 planetWorldId</dt><dd id="planetKernelId">—</dd></div>
       <div><dt>内核 planetWorldTimestamp</dt><dd id="planetKernelTs">—</dd></div>
       <div><dt>私有 planet World ID</dt><dd id="planetWorldId">—</dd></div>
-      <div><dt>私有 planet 时间戳</dt><dd id="planetTs">—</dd></div>
+      <div><dt>私有 planet 时间戳（文件内）</dt><dd id="planetTs">—</dd></div>
       <div><dt>私有 planet 来源</dt><dd id="planetSource">—</dd></div>
     </dl>
     <div id="planetRoots" class="nets planet-roots" hidden></div>
@@ -54,7 +54,7 @@
         <span id="planetMsg" class="muted"></span>
       </div>
     </div>
-    <p class="muted planet-note">上传后控制器会把 planet 同步到 ZeroTier 数据目录并自动重启内核；「恢复官方 Earth」会删除私有 planet 并重启。也可把 planet 文件手工放到数据目录的 <code>zerotier-one/planet</code>（显示为“手工放置”）。</p>
+    <p class="muted planet-note">上传后控制器会把 planet 同步到 ZeroTier 数据目录并自动重启内核；「恢复官方 Earth」会删除私有 planet 并重启。也可把 planet 文件手工放到数据目录的 <code>zerotier-one/planet</code>（显示为“手工放置”）。时间戳取自 planet 文件头内记录的更新时间（Unix 毫秒，按浏览器本地时区显示），不是上传时间；沿用旧模板生成的私服 planet 可能仍为 2019 年，只要与内核 <code>planetWorldTimestamp</code> 一致即说明已正确加载。</p>
   </section>
 
   <section class="card">
