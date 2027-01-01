@@ -61,6 +61,7 @@
         box.appendChild(renderNetwork(n));
       });
     }
+    applyPlanet(st.planet);
   }
 
   function renderNetwork(n) {
@@ -100,6 +101,115 @@
     meta.textContent = ips + dev;
     wrap.appendChild(meta);
     return wrap;
+  }
+
+  function formatMs(ms) {
+    if (!ms) return "";
+    var d = new Date(Number(ms));
+    if (isNaN(d.getTime())) return "";
+    function pad(n) { return (n < 10 ? "0" : "") + n; }
+    return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " +
+      pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds());
+  }
+
+  function formatTs(ms) {
+    if (!ms) return "—";
+    var t = formatMs(ms);
+    return t ? (String(ms) + "（" + t + "）") : String(ms);
+  }
+
+  function planetModeText(p) {
+    if (!p) return "—";
+    if (p.error && p.configured) return "私有 Planet（配置错误）";
+    if (p.configured) {
+      if (p.active) return "私有 Planet（已生效）";
+      if (p.kernel_world_id) return "私有 Planet（未生效，内核仍为官方 Earth）";
+      return "私有 Planet（等待内核重启）";
+    }
+    if (p.error) return "私有 Planet（配置错误）";
+    if (p.kernel_world_id) return "官方 Earth";
+    return "—（等待内核就绪）";
+  }
+
+  function applyPlanet(p) {
+    $("planetMode").textContent = planetModeText(p);
+    $("planetKernelId").textContent = (p && p.kernel_world_id) ? p.kernel_world_id : "—";
+    $("planetKernelTs").textContent = (p && p.kernel_timestamp) ? formatTs(p.kernel_timestamp) : "—";
+    var info = (p && p.info) ? p.info : null;
+    $("planetWorldId").textContent = info ? info.world_id : "—";
+    $("planetTs").textContent = info ? formatTs(info.timestamp) : "—";
+    var src = "";
+    if (p && p.configured && p.source === "upload") src = "已上传（面板）";
+    else if (p && p.configured && p.source === "manual") src = "手工放置（数据目录）";
+    $("planetSource").textContent = src || "—";
+    showBanner($("planetErr"), (p && p.error) ? ("私有 planet 错误：" + p.error) : "");
+
+    var box = $("planetRoots");
+    box.textContent = "";
+    if (info && info.roots && info.roots.length) {
+      info.roots.forEach(function (r) {
+        var wrap = document.createElement("div");
+        wrap.className = "net";
+        var head = document.createElement("div");
+        head.className = "net-head";
+        var name = document.createElement("span");
+        name.className = "net-name";
+        name.textContent = "Root " + text(r.address);
+        head.appendChild(name);
+        wrap.appendChild(head);
+        var meta = document.createElement("div");
+        meta.className = "net-meta";
+        meta.textContent = (r.endpoints && r.endpoints.length) ? r.endpoints.join("  ·  ") : "（无稳定端点）";
+        wrap.appendChild(meta);
+        box.appendChild(wrap);
+      });
+      box.hidden = false;
+    } else {
+      box.hidden = true;
+    }
+  }
+
+  function uploadPlanet() {
+    var input = $("planetFile");
+    var f = input.files && input.files[0];
+    if (!f) {
+      $("planetMsg").textContent = "请先选择 planet 文件";
+      return;
+    }
+    var btn = $("planetUpload");
+    btn.disabled = true;
+    $("planetMsg").textContent = "上传中…";
+    api("api/planet", {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: f
+    }).then(function (res) {
+      input.value = "";
+      var info = res && res.planet;
+      $("planetMsg").textContent = info
+        ? ("已保存（world=" + info.world_id + "），内核正在同步并重启…")
+        : "已保存，内核正在同步并重启…";
+      refresh();
+    }).catch(function (e) {
+      $("planetMsg").textContent = "上传失败：" + e.message;
+    }).then(function () {
+      btn.disabled = false;
+    });
+  }
+
+  function restorePlanet() {
+    var btn = $("planetRestore");
+    btn.disabled = true;
+    $("planetMsg").textContent = "恢复中…";
+    api("api/planet", { method: "DELETE" }).then(function () {
+      $("planetFile").value = "";
+      $("planetMsg").textContent = "已恢复官方 Earth，内核正在重启…";
+      refresh();
+    }).catch(function (e) {
+      $("planetMsg").textContent = "恢复失败：" + e.message;
+    }).then(function () {
+      btn.disabled = false;
+    });
   }
 
   function fillForm(s) {
@@ -180,6 +290,15 @@
 
     document.addEventListener("visibilitychange", function () {
       if (!document.hidden) refresh();
+    });
+
+    $("planetUpload").addEventListener("click", function (ev) {
+      ev.preventDefault();
+      uploadPlanet();
+    });
+    $("planetRestore").addEventListener("click", function (ev) {
+      ev.preventDefault();
+      restorePlanet();
     });
 
     refresh();

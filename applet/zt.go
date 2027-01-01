@@ -16,6 +16,11 @@ type ZTInfo struct {
 	Version string `json:"version"`
 	Online  bool   `json:"online"`
 	TCPFall bool   `json:"tcpFallbackActive"`
+	// PlanetWorldID / PlanetWorldTimestamp identify the World ("planet") the
+	// kernel is actually running. Private planets often keep the official
+	// Earth world id and only differ in the timestamp, so both must match.
+	PlanetWorldID        uint64 `json:"planetWorldId"`
+	PlanetWorldTimestamp uint64 `json:"planetWorldTimestamp"`
 }
 
 // ZTRoute mirrors one entry of a network's managed routes.

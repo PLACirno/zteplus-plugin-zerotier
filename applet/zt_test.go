@@ -13,6 +13,17 @@ func TestParseZTInfo(t *testing.T) {
 	}
 }
 
+func TestParseZTInfoPlanetFields(t *testing.T) {
+	raw := []byte(`{"address":"a1b2c3d4e5","version":"1.4.6","online":true,"tcpFallbackActive":false,"planetWorldId":149604618,"planetWorldTimestamp":1567191349589}`)
+	info, err := parseZTInfo(raw)
+	if err != nil {
+		t.Fatalf("parse info: %v", err)
+	}
+	if info.PlanetWorldID != earthWorldID || info.PlanetWorldTimestamp != 1567191349589 {
+		t.Fatalf("unexpected planet fields: %+v", info)
+	}
+}
+
 func TestParseZTNetworks(t *testing.T) {
 	raw := []byte(`[{"id":"8056c2e21c000001","nwid":"8056c2e21c000001","name":"home","status":"OK","type":"PRIVATE","mac":"aa:bb:cc:dd:ee:ff","assignedAddresses":["10.147.17.5/24"],"routes":[{"target":"10.147.17.0/24","via":null}],"portDeviceName":"ztks5a2b3c","allowManaged":true,"allowGlobal":false,"allowDefault":false,"allowDNS":false}]`)
 	nets, err := parseZTNetworks(raw)
