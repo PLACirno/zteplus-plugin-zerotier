@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 //go:embed web/index.html web/app.js web/style.css
@@ -29,6 +30,7 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("/api/status", a.handleStatus)
 	mux.HandleFunc("/api/settings", a.handleSettings)
 	mux.HandleFunc("/api/planet", a.handlePlanet)
+	mux.HandleFunc("/api/peers", a.handlePeers)
 	mux.HandleFunc("/", a.handleStatic)
 
 	const prefix = "/api/v1/rpkg-ui/zerotier"
@@ -125,6 +127,24 @@ func (a *App) handlePlanet(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
 	}
+}
+
+// handlePeers returns the kernel's current peer table, queried fresh on every
+// request so the UI's refresh button always shows live node state.
+//
+//	GET /api/peers -> {ok, peers: [...], updated_at}
+func (a *App) handlePeers(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	peers, err := a.Peers(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	views := BuildZTPeerViews(peers, time.Now().UnixMilli())
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "peers": views, "updated_at": nowRFC3339()})
 }
 
 func (a *App) handleStatic(w http.ResponseWriter, r *http.Request) {

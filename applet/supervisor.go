@@ -2,7 +2,6 @@ package applet
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log"
 	"net"
@@ -124,6 +123,22 @@ func (a *App) UpdateSettings(in Settings) (Settings, error) {
 	a.status.Settings = clean
 	a.mu.Unlock()
 	return clean, nil
+}
+
+// Peers queries the kernel for its current peer table on demand
+// (`zerotier-cli -j listpeers`) so the web UI can refresh node state without
+// waiting for the supervisor's reconcile tick.
+func (a *App) Peers(ctx context.Context) ([]ZTPeer, error) {
+	home := filepath.Join(a.opt.DataDir, "zerotier-one")
+	out, err := runZTCLI(ctx, a.opt.ZTBinary, home, 5*time.Second, "listpeers")
+	if err != nil {
+		return nil, fmt.Errorf("读取对端列表失败: %w", err)
+	}
+	peers, err := parseZTPeers(out)
+	if err != nil {
+		return nil, fmt.Errorf("解析对端列表失败: %w", err)
+	}
+	return peers, nil
 }
 
 func (a *App) setStatus(st StatusSnapshot) {
@@ -388,9 +403,8 @@ func (a *App) reconcile(ctx context.Context, home string, cur Settings, proc *ex
 	// 4) Peer count (best effort).
 	peers := 0
 	if out, e := runZTCLI(ctx, a.opt.ZTBinary, home, 5*time.Second, "listpeers"); e == nil {
-		var raw []json.RawMessage
-		if json.Unmarshal(bytesTrim(out), &raw) == nil {
-			peers = len(raw)
+		if list, perr := parseZTPeers(out); perr == nil {
+			peers = len(list)
 		}
 	}
 
@@ -676,10 +690,6 @@ func lanCIDR(ip string) string {
 		return ""
 	}
 	return fmt.Sprintf("%d.%d.%d.0/24", v4[0], v4[1], v4[2])
-}
-
-func bytesTrim(b []byte) []byte {
-	return []byte(strings.TrimSpace(string(b)))
 }
 
 func nowRFC3339() string { return time.Now().UTC().Format(time.RFC3339) }

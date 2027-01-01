@@ -5,6 +5,9 @@
   var $ = function (id) { return document.getElementById(id); };
   var pollTimer = null;
   var dirty = false;
+  var currentNets = [];
+  var lastNetsKey = null;
+  var netUI = {}; // nwid -> {open, loading, loaded, error, peers, updatedAt, fetchedAt}
 
   function api(path, opts) {
     return fetch(path, opts || {}).then(function (r) {
@@ -48,59 +51,13 @@
     showBanner($("err"), st.last_error || "");
     showBanner($("hint"), st.hint || "");
 
-    var box = $("networks");
-    box.textContent = "";
-    var nets = st.networks || [];
-    if (!nets.length) {
-      var p = document.createElement("p");
-      p.className = "muted";
-      p.textContent = "暂无网络（在下方填入 Network ID 并保存）";
-      box.appendChild(p);
-    } else {
-      nets.forEach(function (n) {
-        box.appendChild(renderNetwork(n));
-      });
+    currentNets = st.networks || [];
+    var key = JSON.stringify(currentNets);
+    if (key !== lastNetsKey) {
+      lastNetsKey = key;
+      renderNetworks();
     }
     applyPlanet(st.planet);
-  }
-
-  function renderNetwork(n) {
-    var wrap = document.createElement("div");
-    wrap.className = "net";
-
-    var head = document.createElement("div");
-    head.className = "net-head";
-    var name = document.createElement("span");
-    name.className = "net-name";
-    name.textContent = text(n.name || "（未命名网络）");
-    head.appendChild(name);
-
-    var id = document.createElement("span");
-    id.className = "net-id";
-    id.textContent = text(n.id || n.nwid);
-    head.appendChild(id);
-
-    var status = document.createElement("span");
-    var ok = n.status === "OK";
-    status.className = "pill " + (ok ? "ok" : "warn");
-    status.textContent = text(n.status || "未知");
-    head.appendChild(status);
-
-    if (n.type) {
-      var type = document.createElement("span");
-      type.className = "pill";
-      type.textContent = n.type;
-      head.appendChild(type);
-    }
-    wrap.appendChild(head);
-
-    var meta = document.createElement("div");
-    meta.className = "net-meta";
-    var ips = (n.assignedAddresses && n.assignedAddresses.length) ? n.assignedAddresses.join(", ") : "未分配 IP";
-    var dev = n.portDeviceName ? (" · 接口 " + n.portDeviceName) : "";
-    meta.textContent = ips + dev;
-    wrap.appendChild(meta);
-    return wrap;
   }
 
   function pad2(n) { return (n < 10 ? "0" : "") + n; }
@@ -129,6 +86,13 @@
     var d = new Date(Number(ms));
     var t = formatMs(ms);
     return t ? (String(ms) + "（" + t + " " + tzLabel(d) + "）") : String(ms);
+  }
+
+  function formatClock(iso) {
+    if (!iso) return "";
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return String(iso);
+    return pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds());
   }
 
   function planetModeText(p) {
@@ -223,6 +187,194 @@
     }).then(function () {
       btn.disabled = false;
     });
+  }
+
+  function el(tag, cls, txt) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (txt !== undefined && txt !== null) e.textContent = txt;
+    return e;
+  }
+
+  function netUIState(id) {
+    if (!netUI[id]) {
+      netUI[id] = { open: false, loading: false, loaded: false, error: "", peers: [], updatedAt: "", fetchedAt: 0 };
+    }
+    return netUI[id];
+  }
+
+  function renderNetworks() {
+    var box = $("networks");
+    box.textContent = "";
+    if (!currentNets.length) {
+      box.appendChild(el("p", "muted", "暂无网络（在下方填入 Network ID 并保存）"));
+      return;
+    }
+    currentNets.forEach(function (n) {
+      box.appendChild(renderNetwork(n));
+    });
+  }
+
+  function fetchPeers(id) {
+    var st = netUIState(id);
+    st.loading = true;
+    st.error = "";
+    renderNetworks();
+    api("api/peers").then(function (res) {
+      st.peers = (res && res.peers) || [];
+      st.updatedAt = (res && res.updated_at) || "";
+      st.loaded = true;
+      st.fetchedAt = Date.now();
+    }).catch(function (e) {
+      st.error = e.message || "读取失败";
+    }).then(function () {
+      st.loading = false;
+      renderNetworks();
+    });
+  }
+
+  function yesNo(v) { return v ? "是" : "否"; }
+
+  function addGridField(grid, label, value) {
+    var d = document.createElement("div");
+    d.appendChild(el("dt", null, label));
+    d.appendChild(el("dd", null, value));
+    grid.appendChild(d);
+  }
+
+  function renderPeerRow(p) {
+    var tr = document.createElement("tr");
+    tr.appendChild(el("td", "peer-addr", text(p.address)));
+    tr.appendChild(el("td", null, text(p.version)));
+    var role = String(p.role || "").toUpperCase();
+    var roleCls = "peer-role";
+    if (role === "PLANET") roleCls += " role-planet";
+    else if (role === "LEAF") roleCls += " role-leaf";
+    tr.appendChild(el("td", roleCls, role || "-"));
+    tr.appendChild(el("td", "num", typeof p.latency === "number" ? String(p.latency) : "-"));
+    var link = String(p.link || "-").toUpperCase();
+    tr.appendChild(el("td", "peer-link " + (link === "DIRECT" ? "direct" : "relay"), link));
+    tr.appendChild(el("td", "num", (typeof p.last_tx === "number" && p.last_tx >= 0) ? String(p.last_tx) : "-"));
+    tr.appendChild(el("td", "num", (typeof p.last_rx === "number" && p.last_rx >= 0) ? String(p.last_rx) : "-"));
+    tr.appendChild(el("td", "peer-path", text(p.path)));
+    return tr;
+  }
+
+  function renderNetworkDetail(n, id, st) {
+    var d = el("div", "net-detail");
+
+    var grid = document.createElement("dl");
+    grid.className = "grid net-grid";
+    addGridField(grid, "接口", text(n.portDeviceName));
+    addGridField(grid, "MAC", text(n.mac));
+    addGridField(grid, "类型", text(n.type));
+    addGridField(grid, "接受托管地址/路由", yesNo(n.allowManaged));
+    addGridField(grid, "允许全局 IP", yesNo(n.allowGlobal));
+    addGridField(grid, "允许默认路由", yesNo(n.allowDefault));
+    addGridField(grid, "允许托管 DNS", yesNo(n.allowDNS));
+    addGridField(grid, "广播", yesNo(n.broadcastEnabled));
+    addGridField(grid, "桥接", yesNo(n.bridge));
+    d.appendChild(grid);
+
+    var routes = n.routes || [];
+    d.appendChild(el("div", "detail-title", "托管路由"));
+    if (!routes.length) {
+      d.appendChild(el("div", "muted", "（控制器未下发托管路由）"));
+    } else {
+      var rlist = el("div", "route-list");
+      routes.forEach(function (r) {
+        var target = text(r && r.target);
+        var via = r && r.via ? ("via " + r.via) : "（on-link 直连）";
+        rlist.appendChild(el("div", "route-row", target + "  " + via));
+      });
+      d.appendChild(rlist);
+    }
+
+    var phead = el("div", "detail-title peer-title");
+    phead.appendChild(el("span", null, "对端节点（peers）"));
+    var pstatus = el("span", "muted peer-status");
+    if (st.loading) pstatus.textContent = "刷新中…";
+    else if (st.error) pstatus.textContent = "刷新失败：" + st.error;
+    else if (st.updatedAt) pstatus.textContent = "更新于 " + formatClock(st.updatedAt);
+    else if (!st.loaded) pstatus.textContent = "加载中…";
+    phead.appendChild(pstatus);
+    var refreshBtn = el("button", "btn small", st.loading ? "刷新中…" : "刷新");
+    refreshBtn.type = "button";
+    refreshBtn.disabled = st.loading;
+    refreshBtn.addEventListener("click", function (ev) {
+      ev.stopPropagation();
+      fetchPeers(id);
+      refresh();
+    });
+    phead.appendChild(refreshBtn);
+    d.appendChild(phead);
+
+    if (!st.loaded && st.loading) {
+      d.appendChild(el("div", "muted", "正在读取内核对端列表…"));
+    } else if (st.loaded && !st.error && !st.peers.length) {
+      d.appendChild(el("div", "muted", "暂无对端节点（等待根服务器或成员建立连接）"));
+    } else if (st.peers.length) {
+      var pwrap = el("div", "peer-table-wrap");
+      var table = el("table", "peer-table");
+      var thead = document.createElement("thead");
+      var htr = document.createElement("tr");
+      ["ztaddr", "ver", "role", "lat", "link", "lastTX", "lastRX", "path"].forEach(function (h) {
+        htr.appendChild(el("th", (h === "lat" || h === "lastTX" || h === "lastRX") ? "num" : null, h));
+      });
+      thead.appendChild(htr);
+      table.appendChild(thead);
+      var tbody = document.createElement("tbody");
+      st.peers.forEach(function (p) { tbody.appendChild(renderPeerRow(p)); });
+      table.appendChild(tbody);
+      pwrap.appendChild(table);
+      d.appendChild(pwrap);
+    }
+    d.appendChild(el("p", "muted detail-note",
+      "列与 zerotier-cli peers 一致：lastTX/lastRX 为距上次收发的毫秒数，无首选路径时 link 为 RELAY。列表来自内核 listpeers（全局，ZeroTier 1.4.6 不区分单个网络），含根服务器（PLANET）与已连接节点（LEAF）。"));
+    return d;
+  }
+
+  function renderNetwork(n) {
+    var id = String(n.id || n.nwid || "").toLowerCase();
+    var st = netUIState(id);
+    var wrap = el("div", "net" + (st.open ? " open" : ""));
+
+    var head = el("button", "net-head net-toggle");
+    head.type = "button";
+    head.setAttribute("aria-expanded", st.open ? "true" : "false");
+
+    head.appendChild(el("span", "net-name", text(n.name || "（未命名网络）")));
+
+    var idEl = el("span", "net-id", text(n.id || n.nwid));
+    head.appendChild(idEl);
+
+    var status = el("span", "pill " + (n.status === "OK" ? "ok" : "warn"), text(n.status || "未知"));
+    head.appendChild(status);
+
+    if (n.type) head.appendChild(el("span", "pill", n.type));
+
+    var caret = el("span", "net-caret", (st.open ? "▾ 收起" : "▸ 节点详情"));
+    head.appendChild(caret);
+
+    head.addEventListener("click", function () {
+      st.open = !st.open;
+      renderNetworks();
+      if (st.open && !st.loading && (!st.loaded || Date.now() - st.fetchedAt > 10000)) {
+        fetchPeers(id);
+      }
+    });
+    wrap.appendChild(head);
+
+    var meta = el("div", "net-meta");
+    var ips = (n.assignedAddresses && n.assignedAddresses.length) ? n.assignedAddresses.join(", ") : "未分配 IP";
+    var dev = n.portDeviceName ? (" · 接口 " + n.portDeviceName) : "";
+    meta.textContent = ips + dev;
+    wrap.appendChild(meta);
+
+    if (st.open) {
+      wrap.appendChild(renderNetworkDetail(n, id, st));
+    }
+    return wrap;
   }
 
   function fillForm(s) {
